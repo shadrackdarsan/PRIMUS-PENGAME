@@ -1,0 +1,421 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Penalty Shootout — Multiplayer</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    background: #0a0f1a;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    min-height: 100vh;
+    font-family: monospace;
+    user-select: none;
+  }
+  h1 {
+    color: #22c55e;
+    font-size: 14px;
+    letter-spacing: 3px;
+    margin-bottom: 10px;
+    opacity: 0.6;
+  }
+  canvas {
+    display: block;
+    width: 100%;
+    max-width: 640px;
+    border-radius: 12px;
+    border: 1px solid rgba(255,255,255,0.08);
+    cursor: crosshair;
+  }
+  p {
+    color: rgba(255,255,255,0.25);
+    font-size: 10px;
+    margin-top: 8px;
+    letter-spacing: 1px;
+  }
+</style>
+</head>
+<body>
+<h1>PENALTY SHOOTOUT</h1>
+<canvas id="c" width="640" height="462"></canvas>
+<p>MOVE MOUSE TO AIM / DEFEND &nbsp;•&nbsp; CLICK TO SHOOT / DIVE</p>
+
+<script>
+const canvas = document.getElementById('c'), ctx = canvas.getContext('2d');
+const CW = 640, CH = 462;
+const G = { x: 150, y: 40, w: 340, h: 170 };
+const TOTAL = 5;
+const gkCX = () => G.x + G.w / 2;
+const gkCY = () => G.y + G.h - 44;
+const clampGK = (x, y) => [Math.max(G.x + 20, Math.min(G.x + G.w - 20, x)), Math.max(G.y + 26, Math.min(G.y + G.h - 18, y))];
+
+let phase = 'INTRO', round = 1, pScore = 0, cScore = 0;
+let roundLog = [], isSudden = false, tick = 0;
+let aimX = G.x + G.w / 2, aimY = G.y + G.h / 2;
+let animT = 0, shotX = 0, shotY = 0, cpuSX = 0, cpuSY = 0;
+let cpuGKX = gkCX(), cpuGKY = gkCY(), cpuGKTX = gkCX(), cpuGKTY = gkCY();
+let pGKX = gkCX(), pGKY = gkCY(), pGKCommitX = gkCX(), pGKCommitY = gkCY();
+let pDiveTargetX = gkCX(), pDiveTargetY = gkCY();
+let power = 0, powerDir = 1, msg = '', sub = '';
+let sdTimer = 0, mx = CW / 2, my = CH / 2, showLB = false;
+
+// Local storage for leaderboard (offline)
+let lb = { wins: 0, losses: 0, total: 0, history: [] };
+try { const s = localStorage.getItem('penalty_lb'); if (s) lb = JSON.parse(s); } catch(e) {}
+function saveLB(won, ps, cs) {
+  lb.total++; if (won) lb.wins++; else lb.losses++;
+  lb.history.unshift({ r: won ? 'W' : 'L', s: `${ps}-${cs}`, sd: isSudden, d: new Date().toLocaleDateString('en-GB', { month: 'short', day: 'numeric' }) });
+  if (lb.history.length > 12) lb.history.pop();
+  try { localStorage.setItem('penalty_lb', JSON.stringify(lb)); } catch(e) {}
+}
+
+function getPos(e) {
+  const r = canvas.getBoundingClientRect(), sx = CW / r.width, sy = CH / r.height;
+  if (e?.touches?.[0]) return { x: (e.touches[0].clientX - r.left) * sx, y: (e.touches[0].clientY - r.top) * sy };
+  if (e?.clientX != null) return { x: (e.clientX - r.left) * sx, y: (e.clientY - r.top) * sy };
+  return { x: mx, y: my };
+}
+canvas.addEventListener('mousemove', e => {
+  const p = getPos(e); mx = p.x; my = p.y;
+  if (phase === 'P_AIM') { aimX = Math.max(G.x + 8, Math.min(G.x + G.w - 8, p.x)); aimY = Math.max(G.y + 8, Math.min(G.y + G.h - 8, p.y)); }
+  if (phase === 'CPU_GK') { const [cx, cy] = clampGK(p.x, p.y); pDiveTargetX = cx; pDiveTargetY = cy; }
+});
+canvas.addEventListener('touchmove', e => {
+  e.preventDefault(); const p = getPos(e); mx = p.x; my = p.y;
+  if (phase === 'P_AIM') { aimX = Math.max(G.x + 8, Math.min(G.x + G.w - 8, p.x)); aimY = Math.max(G.y + 8, Math.min(G.y + G.h - 8, p.y)); }
+  if (phase === 'CPU_GK') { const [cx, cy] = clampGK(p.x, p.y); pDiveTargetX = cx; pDiveTargetY = cy; }
+}, { passive: false });
+canvas.addEventListener('click', handleClick);
+canvas.addEventListener('touchend', e => { e.preventDefault(); handleClick(e); }, { passive: false });
+
+function handleClick(e) {
+  if (e?.type === 'touchend') { const p = getPos(e); mx = p.x; my = p.y; }
+  if (showLB) { showLB = false; return; }
+  if ((phase === 'INTRO' || phase === 'GAME_OVER') && mx >= CW / 2 - 90 && mx <= CW / 2 + 90 && my >= 255 && my <= 283) { showLB = true; return; }
+  switch (phase) {
+    case 'INTRO': startGame(); break;
+    case 'P_AIM': doShoot(); break;
+    case 'P_RESULT': startCPUTurn(); break;
+    case 'CPU_GK': commitDive(); break;
+    case 'CPU_RESULT': nextOrEnd(); break;
+    case 'SD_INTRO': phase = 'P_AIM'; break;
+    case 'GAME_OVER': phase = 'INTRO'; break;
+  }
+}
+function startGame() { round = 1; pScore = 0; cScore = 0; roundLog = []; isSudden = false; resetShot(); phase = 'P_AIM'; }
+function resetShot() {
+  aimX = G.x + G.w / 2; aimY = G.y + G.h / 2;
+  cpuGKX = gkCX(); cpuGKY = gkCY(); cpuGKTX = gkCX(); cpuGKTY = gkCY();
+  pGKX = gkCX(); pGKY = gkCY(); pGKCommitX = gkCX(); pGKCommitY = gkCY();
+  pDiveTargetX = gkCX(); pDiveTargetY = gkCY();
+  animT = 0; power = 0; powerDir = 1;
+}
+function doShoot() {
+  shotX = aimX; shotY = aimY;
+  const nx = (aimX - (G.x + G.w / 2)) / (G.w / 2), ny = (aimY - (G.y + G.h / 2)) / (G.h / 2);
+  const acc = 0.68, gx = nx * acc + (Math.random() - 0.5) * (1 - acc) * 1.4, gy = ny * acc + (Math.random() - 0.5) * (1 - acc) * 1.1;
+  const [tx, ty] = clampGK(gkCX() + gx * (G.w / 2 - 18), gkCY() + gy * (G.h / 2 - 20));
+  cpuGKTX = tx; cpuGKTY = ty; animT = 0; phase = 'P_SHOOT';
+}
+function resolvePlayerShot() {
+  const dx = shotX - cpuGKTX, dy = shotY - cpuGKTY, saved = Math.abs(dx) < 28 && Math.abs(dy) < 35;
+  if (!saved) pScore++; ensureRound(); roundLog[round - 1].p = !saved;
+  msg = saved ? 'SAVED!' : 'GOAL!'; sub = saved ? 'CPU keeper got it!' : 'You scored!'; phase = 'P_RESULT';
+}
+function startCPUTurn() {
+  const zones = [[G.x + 22, G.y + 22], [G.x + G.w - 22, G.y + 22], [G.x + 22, G.y + G.h - 22], [G.x + G.w - 22, G.y + G.h - 22], [G.x + G.w / 2, G.y + 22], [G.x + G.w / 2, G.y + G.h / 2]];
+  const [zx, zy] = zones[Math.floor(Math.random() * zones.length)];
+  cpuSX = Math.max(G.x + 8, Math.min(G.x + G.w - 8, zx + (Math.random() - 0.5) * 28));
+  cpuSY = Math.max(G.y + 8, Math.min(G.y + G.h - 8, zy + (Math.random() - 0.5) * 20));
+  pGKX = gkCX(); pGKY = gkCY(); pDiveTargetX = gkCX(); pDiveTargetY = gkCY(); animT = 0; phase = 'CPU_GK';
+}
+function commitDive() { pGKCommitX = pDiveTargetX; pGKCommitY = pDiveTargetY; animT = 0; phase = 'CPU_SHOOT'; }
+function resolveCPUShot() {
+  const dx = cpuSX - pGKCommitX, dy = cpuSY - pGKCommitY, saved = Math.abs(dx) < 28 && Math.abs(dy) < 35;
+  if (!saved) cScore++; ensureRound(); roundLog[round - 1].c = !saved;
+  msg = saved ? 'SAVED!' : 'GOAL!'; sub = saved ? 'Great save!' : 'CPU scores!'; phase = 'CPU_RESULT';
+}
+function ensureRound() { if (!roundLog[round - 1]) roundLog[round - 1] = { p: null, c: null }; }
+function nextOrEnd() {
+  if (round >= TOTAL && !isSudden) {
+    if (pScore === cScore) { isSudden = true; round++; sdTimer = 0; phase = 'SD_INTRO'; } else endGame();
+  } else if (isSudden) {
+    if (pScore !== cScore) endGame(); else { round++; resetShot(); phase = 'P_AIM'; }
+  } else { round++; resetShot(); phase = 'P_AIM'; }
+}
+function endGame() { saveLB(pScore > cScore, pScore, cScore); phase = 'GAME_OVER'; }
+function lerp(a, b, t) { return a + (b - a) * Math.min(1, Math.max(0, t)); }
+function easeOut(t) { return 1 - (1 - t) * (1 - t); }
+
+function update() {
+  tick++;
+  if (phase === 'P_AIM') { power = Math.max(0, Math.min(100, power + powerDir * 1.7)); if (power >= 100) powerDir = -1; if (power <= 0) powerDir = 1; }
+  if (phase === 'P_SHOOT') { animT = Math.min(1, animT + 0.025); const t = easeOut(Math.max(0, (animT - 0.18) / 0.65)); cpuGKX = gkCX() + (cpuGKTX - gkCX()) * t; cpuGKY = gkCY() + (cpuGKTY - gkCY()) * t; if (animT >= 1) resolvePlayerShot(); }
+  if (phase === 'CPU_SHOOT') { animT = Math.min(1, animT + 0.025); const t = easeOut(Math.max(0, (animT - 0.18) / 0.65)); pGKX = gkCX() + (pGKCommitX - gkCX()) * t; pGKY = gkCY() + (pGKCommitY - gkCY()) * t; if (animT >= 1) resolveCPUShot(); }
+  if (phase === 'SD_INTRO') { sdTimer++; if (sdTimer > 165) phase = 'P_AIM'; }
+}
+
+function drawStadium() {
+  const sky = ctx.createLinearGradient(0, 0, 0, 260); sky.addColorStop(0, '#0a0f1e'); sky.addColorStop(1, '#1a2744');
+  ctx.fillStyle = sky; ctx.fillRect(0, 0, CW, 260);
+  ctx.fillStyle = '#161e34'; ctx.beginPath(); ctx.moveTo(-10, 260); ctx.quadraticCurveTo(CW / 2, -30, CW + 10, 260); ctx.closePath(); ctx.fill();
+  const bc = ['#1a2a4a', '#1e3056', '#243868', '#1a2a4a', '#0f1a30'];
+  for (let i = 0; i < 5; i++) {
+    const y1 = 78 + i * 22; ctx.save(); ctx.beginPath(); ctx.moveTo(-10, 260); ctx.quadraticCurveTo(CW / 2, -30, CW + 10, 260); ctx.closePath(); ctx.clip();
+    ctx.fillStyle = bc[i]; ctx.fillRect(0, y1, CW, 20);
+    ctx.fillStyle = 'rgba(255,255,255,0.06)'; for (let x = 8; x < CW; x += 14) { const j = Math.sin(x * 0.3 + i) * 3; ctx.beginPath(); ctx.arc(x, y1 + 5 + j, 3, 0, Math.PI * 2); ctx.fill(); }
+    const sc = ['#c0392b', '#2980b9', '#f39c12', '#27ae60', '#8e44ad']; for (let x = 12; x < CW; x += 18) { ctx.fillStyle = sc[Math.floor((x + i * 7) * 0.1) % sc.length] + '44'; ctx.beginPath(); ctx.arc(x, y1 + 12, 4, 0, Math.PI * 2); ctx.fill(); }
+    ctx.restore();
+  }
+  ctx.fillStyle = '#0d1624'; ctx.fillRect(0, 186, CW, 75); ctx.fillStyle = '#0f1e38'; ctx.fillRect(0, 186, CW, 18);
+  for (let row = 0; row < 3; row++) { for (let x = 8; x < CW; x += 16) { ctx.fillStyle = ['#1a3a6a', '#2c3e70', '#0d2248'][row]; ctx.beginPath(); ctx.arc(x, 196 + row * 18, 5, 0, Math.PI * 2); ctx.fill(); ctx.fillStyle = 'rgba(255,255,255,0.1)'; ctx.beginPath(); ctx.arc(x - 1, 193 + row * 18, 2, 0, Math.PI * 2); ctx.fill(); } }
+  [[28, 60], [CW - 28, 60]].forEach(([px, py]) => {
+    ctx.strokeStyle = '#8899bb'; ctx.lineWidth = 3; ctx.lineCap = 'round'; ctx.beginPath(); ctx.moveTo(px, 260); ctx.lineTo(px, py); ctx.stroke();
+    const lx = px + (px < CW / 2 ? 28 : -28); ctx.beginPath(); ctx.moveTo(px, py); ctx.lineTo(lx, py + 14); ctx.stroke();
+    ctx.fillStyle = '#fffde7'; for (let i = 0; i < 4; i++) { ctx.beginPath(); ctx.arc(lx + (i - 1.5) * 7, py + 14, 3, 0, Math.PI * 2); ctx.fill(); }
+    const lg = ctx.createRadialGradient(lx, py + 14, 0, lx, py + 14, 55); lg.addColorStop(0, 'rgba(255,250,200,0.13)'); lg.addColorStop(1, 'rgba(255,250,200,0)'); ctx.fillStyle = lg; ctx.beginPath(); ctx.arc(lx, py + 14, 55, 0, Math.PI * 2); ctx.fill();
+  });
+  for (let i = 0; i < 8; i++) { ctx.fillStyle = i % 2 === 0 ? '#1b7430' : '#196228'; ctx.fillRect(i * 80, 258, 80, 204); }
+  ctx.strokeStyle = 'rgba(255,255,255,0.15)'; ctx.lineWidth = 1.5; ctx.strokeRect(88, 272, 464, 140);
+  ctx.fillStyle = 'rgba(255,255,255,0.28)'; ctx.beginPath(); ctx.arc(CW / 2, 396, 3.5, 0, Math.PI * 2); ctx.fill();
+}
+
+function drawGoalNet() {
+  ctx.strokeStyle = 'rgba(210,210,210,0.1)'; ctx.lineWidth = 0.8;
+  for (let x = G.x; x <= G.x + G.w; x += 18) { ctx.beginPath(); ctx.moveTo(x, G.y); ctx.lineTo(x + 2, G.y + G.h); ctx.stroke(); }
+  for (let y = G.y; y <= G.y + G.h; y += 14) { ctx.beginPath(); ctx.moveTo(G.x, y); ctx.lineTo(G.x + G.w, y); ctx.stroke(); }
+  ctx.strokeStyle = '#f0f0f0'; ctx.lineWidth = 5.5; ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(G.x, G.y + G.h); ctx.lineTo(G.x, G.y); ctx.lineTo(G.x + G.w, G.y); ctx.lineTo(G.x + G.w, G.y + G.h); ctx.stroke();
+  ctx.strokeStyle = 'rgba(200,200,200,0.3)'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(G.x, G.y); ctx.lineTo(G.x + 18, G.y + 22); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(G.x + G.w, G.y); ctx.lineTo(G.x + G.w - 18, G.y + 22); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(G.x + 18, G.y + 22); ctx.lineTo(G.x + G.w - 18, G.y + 22); ctx.stroke();
+}
+
+function drawHumanGK(cx, cy, targetX, targetY, shirt, gloveCol, isPlayer, diveT) {
+  const stretchT = easeOut(Math.min(diveT * 1.5, 1));
+  const ddx = targetX - gkCX(), ddy = targetY - gkCY();
+  const dist = Math.sqrt(ddx * ddx + ddy * ddy);
+  const diveAngle = dist > 4 ? Math.atan2(ddx, ddy) : 0;
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.fillStyle = 'rgba(0,0,0,0.2)'; ctx.beginPath(); ctx.ellipse(0, 50, 24, 7, 0, 0, Math.PI * 2); ctx.fill();
+
+  const thighSpreadBase = 0.45;
+  const diveDir = dist > 4 ? Math.sign(ddx) : 0;
+  const leftThigh = lerp(thighSpreadBase, diveDir < 0 ? 0.7 : 0.2, stretchT);
+  const rightThigh = lerp(-thighSpreadBase, diveDir > 0 ? -0.7 : -0.2, stretchT);
+  const kneeBend = lerp(0.55, 0.2, stretchT);
+
+  ctx.save(); ctx.translate(-5, 18); ctx.rotate(leftThigh);
+  ctx.fillStyle = '#111827'; ctx.beginPath(); ctx.roundRect(-5, 0, 10, 22, 3); ctx.fill();
+  ctx.save(); ctx.translate(0, 22); ctx.rotate(-kneeBend * Math.sign(leftThigh || 1));
+  ctx.fillStyle = '#111827'; ctx.beginPath(); ctx.roundRect(-5, 0, 10, 20, 3); ctx.fill();
+  ctx.fillStyle = 'rgba(255,255,255,0.12)'; ctx.beginPath(); ctx.roundRect(-3, 2, 6, 14, 2); ctx.fill();
+  ctx.fillStyle = isPlayer ? '#0c1440' : '#1a0000'; ctx.beginPath(); ctx.roundRect(-7, 18, 16, 9, 3); ctx.fill();
+  ctx.restore(); ctx.restore();
+
+  ctx.save(); ctx.translate(5, 18); ctx.rotate(rightThigh);
+  ctx.fillStyle = '#111827'; ctx.beginPath(); ctx.roundRect(-5, 0, 10, 22, 3); ctx.fill();
+  ctx.save(); ctx.translate(0, 22); ctx.rotate(-kneeBend * Math.sign(rightThigh || -1));
+  ctx.fillStyle = '#111827'; ctx.beginPath(); ctx.roundRect(-5, 0, 10, 20, 3); ctx.fill();
+  ctx.fillStyle = 'rgba(255,255,255,0.12)'; ctx.beginPath(); ctx.roundRect(-3, 2, 6, 14, 2); ctx.fill();
+  ctx.fillStyle = isPlayer ? '#0c1440' : '#1a0000'; ctx.beginPath(); ctx.roundRect(-7, 18, 16, 9, 3); ctx.fill();
+  ctx.restore(); ctx.restore();
+
+  const bodyLean = stretchT * Math.max(-0.22, Math.min(0.22, ddx / 100));
+  ctx.save(); ctx.rotate(bodyLean);
+  ctx.fillStyle = shirt; ctx.save(); ctx.transform(1, 0.04, 0, 1, 0, 0);
+  ctx.beginPath(); ctx.moveTo(-13, 0); ctx.lineTo(-14, 22); ctx.lineTo(14, 22); ctx.lineTo(13, 0); ctx.quadraticCurveTo(0, -6, 0, -6); ctx.quadraticCurveTo(0, -6, -13, 0); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = 'rgba(0,0,0,0.15)'; ctx.beginPath(); ctx.roundRect(-3, -4, 6, 26, 2); ctx.fill();
+  ctx.restore();
+  ctx.fillStyle = 'rgba(255,255,255,0.18)'; ctx.beginPath(); ctx.ellipse(0, 0, 4, 3, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = 'rgba(255,255,255,0.8)'; ctx.font = 'bold 8px monospace'; ctx.textAlign = 'center'; ctx.fillText(isPlayer ? 'P' : '1', 0, 17);
+
+  const armLen = lerp(22, 34, stretchT), gloveR = lerp(7, 11, stretchT);
+  const armLAngle = lerp(-Math.PI / 2, diveAngle - 0.15, stretchT);
+  const armRAngle = lerp(Math.PI / 2, diveAngle + 0.15, stretchT);
+
+  function drawArm(angle, side) {
+    ctx.save(); ctx.translate(side * 13, 2); ctx.rotate(angle);
+    ctx.fillStyle = shirt; ctx.beginPath(); ctx.roundRect(-4, 0, 9, armLen * 0.48, 4); ctx.fill();
+    const elbowBend = lerp(side * 0.18, 0, stretchT);
+    ctx.save(); ctx.translate(0, armLen * 0.48); ctx.rotate(elbowBend);
+    ctx.fillStyle = shirt; ctx.beginPath(); ctx.roundRect(-4, 0, 9, armLen * 0.52, 4); ctx.fill();
+    ctx.fillStyle = 'rgba(255,255,255,0.25)'; ctx.beginPath(); ctx.roundRect(-5, armLen * 0.38, 11, 6, 2); ctx.fill();
+    ctx.fillStyle = gloveCol; ctx.beginPath(); ctx.ellipse(0, armLen * 0.54, gloveR * 1.1, gloveR * 0.75, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = 'rgba(0,0,0,0.15)'; ctx.beginPath(); ctx.ellipse(0, armLen * 0.54, gloveR * 0.55, gloveR * 0.35, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = gloveCol;
+    for (let f = 0; f < 4; f++) { const fx = (f - 1.5) * 3.6, flen = gloveR * (f === 0 || f === 3 ? 0.45 : 0.55); ctx.beginPath(); ctx.ellipse(fx, armLen * 0.54 - gloveR * 0.3, 2.4, flen, 0, 0, Math.PI * 2); ctx.fill(); ctx.strokeStyle = 'rgba(0,0,0,0.2)'; ctx.lineWidth = 0.7; ctx.beginPath(); ctx.moveTo(fx, armLen * 0.54 - flen * 0.1); ctx.lineTo(fx, armLen * 0.54 - flen * 0.8); ctx.stroke(); }
+    ctx.fillStyle = gloveCol; ctx.save(); ctx.translate(side > 0 ? -gloveR * 1.0 : gloveR * 1.0, armLen * 0.54); ctx.rotate(side > 0 ? -0.7 : 0.7); ctx.beginPath(); ctx.ellipse(0, -gloveR * 0.35, 2.8, gloveR * 0.42, 0, 0, Math.PI * 2); ctx.fill(); ctx.restore();
+    ctx.restore(); ctx.restore();
+  }
+  drawArm(armLAngle, -1); drawArm(armRAngle, 1);
+  ctx.restore();
+
+  const headLean = bodyLean * 0.4;
+  ctx.save(); ctx.rotate(headLean);
+  ctx.fillStyle = '#c8804a'; ctx.beginPath(); ctx.roundRect(-4, -13, 8, 10, 2); ctx.fill();
+  ctx.fillStyle = '#e8956d'; ctx.beginPath(); ctx.ellipse(0, -24, 13, 15, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = isPlayer ? '#222' : '#6b4226';
+  ctx.beginPath(); ctx.ellipse(0, -35, 13, 7, 0, Math.PI, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(-12, -25, 4.5, Math.PI * 0.75, Math.PI * 1.4); ctx.fill();
+  ctx.beginPath(); ctx.arc(12, -25, 4.5, Math.PI * 1.6, Math.PI * 2.25); ctx.fill();
+  const browRaise = stretchT * 0.6;
+  ctx.fillStyle = isPlayer ? '#333' : '#5c3410';
+  ctx.beginPath(); ctx.roundRect(-9, -30 - browRaise, 7, 2.5, 1); ctx.fill();
+  ctx.beginPath(); ctx.roundRect(2, -30 - browRaise, 7, 2.5, 1); ctx.fill();
+  ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.ellipse(-4.5, -25, 3.5, 2.5, 0, 0, Math.PI * 2); ctx.fill(); ctx.beginPath(); ctx.ellipse(4.5, -25, 3.5, 2.5, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#1a0a00'; ctx.beginPath(); ctx.arc(-4.5, -25, 1.6, 0, Math.PI * 2); ctx.fill(); ctx.beginPath(); ctx.arc(4.5, -25, 1.6, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = 'rgba(255,255,255,0.5)'; ctx.beginPath(); ctx.arc(-3.8, -25.6, 0.6, 0, Math.PI * 2); ctx.fill(); ctx.beginPath(); ctx.arc(5.2, -25.6, 0.6, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#c07850'; ctx.beginPath(); ctx.ellipse(0, -20, 2.5, 1.5, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = '#b06040'; ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(-2, -21); ctx.lineTo(0, -17.5); ctx.lineTo(2, -21); ctx.stroke();
+  ctx.strokeStyle = '#8b4513'; ctx.lineWidth = 1.5; ctx.lineCap = 'round';
+  if (stretchT > 0.55) { ctx.fillStyle = '#3d0000'; ctx.beginPath(); ctx.arc(0, -14, 4, 0, Math.PI); ctx.fill(); ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.roundRect(-3, -15, 6, 3, 1); ctx.fill(); }
+  else { ctx.beginPath(); ctx.moveTo(-4, -14); ctx.quadraticCurveTo(0, -13, 4, -14); ctx.stroke(); }
+  ctx.fillStyle = 'rgba(100,60,20,0.18)'; ctx.beginPath(); ctx.ellipse(0, -14, 7, 5, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#d4875a'; ctx.beginPath(); ctx.ellipse(-13, -24, 3.5, 5, 0, 0, Math.PI * 2); ctx.fill(); ctx.beginPath(); ctx.ellipse(13, -24, 3.5, 5, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+  ctx.restore();
+}
+
+function drawKicker(kickT, shirt, hairCol) {
+  const kx = CW / 2, ky = 380;
+  ctx.save(); ctx.translate(kx, ky); ctx.rotate(lerp(0, 0.26, Math.min(kickT / 0.6, 1)));
+  ctx.fillStyle = 'rgba(0,0,0,0.18)'; ctx.beginPath(); ctx.ellipse(0, 46, 16, 5, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.save(); ctx.translate(-7, 18); ctx.rotate(lerp(0.06, 0.14, kickT));
+  ctx.fillStyle = '#1f2937'; ctx.beginPath(); ctx.roundRect(-5, 0, 10, 25, 3); ctx.fill();
+  ctx.fillStyle = '#0f172a'; ctx.beginPath(); ctx.roundRect(-7, 23, 15, 9, 2); ctx.fill(); ctx.restore();
+  let kl = kickT < 0.25 ? lerp(0.1, -0.9, kickT / 0.25) : kickT < 0.52 ? lerp(-0.9, 1.45, (kickT - 0.25) / 0.27) : lerp(1.45, 1.75, (kickT - 0.52) / 0.48);
+  const kb = kickT < 0.25 ? lerp(0, 0.85, kickT / 0.25) : lerp(0.85, 0, (kickT - 0.25) / 0.27);
+  ctx.save(); ctx.translate(7, 18); ctx.rotate(kl);
+  ctx.fillStyle = '#1f2937'; ctx.beginPath(); ctx.roundRect(-5, 0, 10, 25, 3); ctx.fill();
+  ctx.save(); ctx.translate(0, 25); ctx.rotate(-kb);
+  ctx.fillStyle = '#1f2937'; ctx.beginPath(); ctx.roundRect(-5, 0, 10, 22, 3); ctx.fill();
+  ctx.fillStyle = kickT > 0.32 && kickT < 0.58 ? '#ef4444' : '#0f172a'; ctx.beginPath(); ctx.roundRect(-7, 20, 15, 8, 2); ctx.fill();
+  ctx.restore(); ctx.restore();
+  ctx.fillStyle = shirt; ctx.beginPath(); ctx.moveTo(-13, 2); ctx.lineTo(-14, 22); ctx.lineTo(14, 22); ctx.lineTo(13, 2); ctx.quadraticCurveTo(0, -5, 0, -5); ctx.quadraticCurveTo(0, -5, -13, 2); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = 'rgba(255,255,255,0.7)'; ctx.font = 'bold 8px monospace'; ctx.textAlign = 'center'; ctx.fillText('10', 0, 17);
+  const aL = lerp(-0.7, -1.4, kickT < 0.5 ? kickT / 0.5 : 1 - (kickT - 0.5) / 0.5), aR = lerp(0.7, 1.2, kickT < 0.5 ? kickT / 0.5 : 0.8);
+  [[aL, -12], [aR, 12]].forEach(([a, tx]) => { ctx.save(); ctx.translate(tx, 2); ctx.rotate(a); ctx.fillStyle = shirt; ctx.beginPath(); ctx.roundRect(-4, 0, 8, 17, 3); ctx.fill(); ctx.fillStyle = '#e8956d'; ctx.beginPath(); ctx.ellipse(0, 18, 4, 3.5, 0, 0, Math.PI * 2); ctx.fill(); ctx.restore(); });
+  ctx.fillStyle = '#d4956a'; ctx.beginPath(); ctx.roundRect(-3, -11, 7, 9, 2); ctx.fill();
+  ctx.fillStyle = '#e8956d'; ctx.beginPath(); ctx.ellipse(0, -20, 11, 12, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = hairCol; ctx.beginPath(); ctx.ellipse(0, -30, 11, 6, 0, Math.PI, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(-10, -21, 4, Math.PI * 0.8, Math.PI * 1.4); ctx.fill(); ctx.beginPath(); ctx.arc(10, -21, 4, Math.PI * 1.6, Math.PI * 2.2); ctx.fill();
+  ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.ellipse(-4, -20, 3, 2, 0, 0, Math.PI * 2); ctx.fill(); ctx.beginPath(); ctx.ellipse(4, -20, 3, 2, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#111'; ctx.beginPath(); ctx.arc(-4, -20, 1.3, 0, Math.PI * 2); ctx.fill(); ctx.beginPath(); ctx.arc(4, -20, 1.3, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = '#3d2008'; ctx.lineWidth = 1.3; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(-7, -25); ctx.lineTo(-1.5, -24.5); ctx.stroke(); ctx.beginPath(); ctx.moveTo(7, -25); ctx.lineTo(1.5, -24.5); ctx.stroke();
+  ctx.strokeStyle = '#c07850'; ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(0, -18.5); ctx.lineTo(-1.5, -15); ctx.lineTo(1.5, -15); ctx.stroke();
+  if (kickT > 0.2 && kickT < 0.62) { ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.roundRect(-4, -13, 8, 4, 1); ctx.fill(); }
+  else { ctx.strokeStyle = '#a0522d'; ctx.lineWidth = 1.3; ctx.beginPath(); ctx.moveTo(-3.5, -12); ctx.lineTo(3.5, -12); ctx.stroke(); }
+  ctx.fillStyle = '#d4875a'; ctx.beginPath(); ctx.ellipse(-11, -20, 2.5, 4, 0, 0, Math.PI * 2); ctx.fill(); ctx.beginPath(); ctx.ellipse(11, -20, 2.5, 4, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+}
+
+function drawBall(bx, by, sc) {
+  const br = 14 * Math.max(sc, 0.3);
+  ctx.fillStyle = 'rgba(0,0,0,0.2)'; ctx.beginPath(); ctx.ellipse(bx, by + br + 1, br * 1.3, br * 0.42, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(bx, by, br, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#222';
+  [[0, -0.22, 0.28], [0.46, 0.26, 0.19], [-0.46, 0.26, 0.19], [0.28, -0.5, 0.15], [-0.28, -0.5, 0.15]].forEach(([dx, dy, r]) => { ctx.beginPath(); ctx.arc(bx + br * dx, by + br * dy, br * r, 0, Math.PI * 2); ctx.fill(); });
+  ctx.fillStyle = 'rgba(255,255,255,0.35)'; ctx.beginPath(); ctx.ellipse(bx - br * 0.28, by - br * 0.3, br * 0.22, br * 0.15, -0.5, 0, Math.PI * 2); ctx.fill();
+}
+
+function drawAimCursor() {
+  ctx.strokeStyle = 'rgba(239,68,68,0.9)'; ctx.lineWidth = 1.8; ctx.lineCap = 'round';
+  [[aimX - 13, aimY, aimX - 5, aimY], [aimX + 5, aimY, aimX + 13, aimY], [aimX, aimY - 13, aimX, aimY - 5], [aimX, aimY + 5, aimX, aimY + 13]].forEach(([x1, y1, x2, y2]) => { ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke(); });
+  ctx.beginPath(); ctx.arc(aimX, aimY, 18, 0, Math.PI * 2); ctx.stroke();
+}
+function drawDiveCursor() {
+  const x = pDiveTargetX, y = pDiveTargetY, pulse = 0.45 + 0.55 * Math.abs(Math.sin(tick * 0.1));
+  ctx.strokeStyle = `rgba(96,200,255,${pulse})`; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(x, y, 22, 0, Math.PI * 2); ctx.stroke();
+  ctx.fillStyle = `rgba(96,200,255,${pulse * 0.14})`; ctx.beginPath(); ctx.arc(x, y, 22, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = 'rgba(96,200,255,0.6)'; ctx.font = '8px monospace'; ctx.textAlign = 'center'; ctx.fillText('DIVE', x, y + 34);
+}
+function drawPowerBar() {
+  const bx = CW - 36, by = 68, bw = 14, bh = 250;
+  ctx.fillStyle = 'rgba(0,0,0,0.4)'; ctx.fillRect(bx, by, bw, bh); ctx.strokeStyle = 'rgba(255,255,255,0.12)'; ctx.lineWidth = 1; ctx.strokeRect(bx, by, bw, bh);
+  const fh = bh * (power / 100); ctx.fillStyle = power > 70 ? '#ef4444' : power > 42 ? '#f59e0b' : '#22c55e'; ctx.fillRect(bx, by + bh - fh, bw, fh);
+  ctx.fillStyle = 'rgba(255,255,255,0.38)'; ctx.font = '7px monospace'; ctx.textAlign = 'center'; ctx.fillText('PWR', bx + bw / 2, by - 6);
+}
+function ov(a, rgb) { ctx.fillStyle = `rgba(${rgb || '0,0,0'},${a})`; ctx.fillRect(0, 0, CW, 420); }
+function ct(t, c, y, sz) { ctx.fillStyle = c; ctx.font = `${sz || 11}px monospace`; ctx.textAlign = 'center'; ctx.fillText(t, CW / 2, y); }
+function blink() { return Math.floor(tick / 26) % 2 === 0; }
+function rrect(x, y, w, h, r, f) { ctx.beginPath(); ctx.moveTo(x + r, y); ctx.lineTo(x + w - r, y); ctx.quadraticCurveTo(x + w, y, x + w, y + r); ctx.lineTo(x + w, y + h - r); ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h); ctx.lineTo(x + r, y + h); ctx.quadraticCurveTo(x, y + h, x, y + h - r); ctx.lineTo(x, y + r); ctx.quadraticCurveTo(x, y, x + r, y); ctx.closePath(); if (f) ctx.fill(); else ctx.stroke(); }
+function lbBtn(cy, w, l) { ctx.fillStyle = 'rgba(255,255,255,0.07)'; rrect(CW / 2 - w / 2, cy, w, 28, 4, true); ctx.strokeStyle = 'rgba(255,255,255,0.2)'; ctx.lineWidth = 1; rrect(CW / 2 - w / 2, cy, w, 28, 4, false); ct(l, '#94a3b8', cy + 18, 10); }
+function drawBanner(t, c) { ctx.fillStyle = 'rgba(0,0,0,0.62)'; ctx.fillRect(0, 0, CW, 30); ctx.fillStyle = c || '#fff'; ctx.font = 'bold 11px monospace'; ctx.textAlign = 'center'; ctx.fillText(t, CW / 2, 19); }
+
+function drawBottomBar() {
+  const bY = 420;
+  ctx.fillStyle = '#060c16'; ctx.fillRect(0, bY, CW, CH - bY); ctx.strokeStyle = 'rgba(255,255,255,0.06)'; ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(0, bY); ctx.lineTo(CW, bY); ctx.stroke();
+  ctx.fillStyle = 'rgba(255,255,255,0.38)'; ctx.font = '9px monospace'; ctx.textAlign = 'left'; ctx.fillText('YOU', 22, bY + 12);
+  ctx.fillStyle = pScore > cScore ? '#22c55e' : pScore < cScore ? '#ef4444' : '#94a3b8'; ctx.font = 'bold 20px monospace'; ctx.fillText(`${pScore}`, 22, bY + 35);
+  ctx.fillStyle = 'rgba(255,255,255,0.15)'; ctx.font = '11px monospace'; ctx.textAlign = 'center'; ctx.fillText('vs', CW / 2, bY + 30);
+  ctx.fillStyle = 'rgba(255,255,255,0.38)'; ctx.font = '9px monospace'; ctx.textAlign = 'right'; ctx.fillText('CPU', CW - 22, bY + 12);
+  ctx.fillStyle = cScore > pScore ? '#ef4444' : cScore < pScore ? '#22c55e' : '#94a3b8'; ctx.font = 'bold 20px monospace'; ctx.fillText(`${cScore}`, CW - 22, bY + 35);
+  const td = Math.max(TOTAL, roundLog.length + (isSudden ? 1 : 0)), dw = 30, ds = CW / 2 - td * dw / 2;
+  ctx.fillStyle = 'rgba(255,255,255,0.22)'; ctx.font = '7px monospace'; ctx.textAlign = 'right'; ctx.fillText('YOU', ds - 6, bY + 14); ctx.fillText('CPU', ds - 6, bY + 34);
+  for (let i = 0; i < td; i++) {
+    const dx = ds + i * dw + dw / 2, rl = roundLog[i], pG = rl ? rl.p : null, cG = rl ? rl.c : null, cur = i === round - 1, isSd = i >= TOTAL;
+    ctx.fillStyle = pG === true ? '#22c55e' : pG === false ? '#ef4444' : cur ? 'rgba(255,255,255,0.38)' : 'rgba(255,255,255,0.08)'; ctx.beginPath(); ctx.arc(dx, bY + 12, 5.5, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = cG === true ? '#22c55e' : cG === false ? '#ef4444' : cur ? 'rgba(255,255,255,0.38)' : 'rgba(255,255,255,0.08)'; ctx.beginPath(); ctx.arc(dx, bY + 32, 5.5, 0, Math.PI * 2); ctx.fill();
+    if (isSd) { ctx.strokeStyle = '#f59e0b'; ctx.lineWidth = 1.2; ctx.beginPath(); ctx.arc(dx, bY + 12, 8, 0, Math.PI * 2); ctx.stroke(); ctx.beginPath(); ctx.arc(dx, bY + 32, 8, 0, Math.PI * 2); ctx.stroke(); }
+  }
+  ctx.fillStyle = 'rgba(255,255,255,0.15)'; ctx.font = '8px monospace'; ctx.textAlign = 'center'; ctx.fillText(isSudden ? `SUDDEN DEATH — Round ${round}` : `ROUND ${Math.min(round, TOTAL)} OF ${TOTAL}`, CW / 2, CH - 3);
+}
+
+function drawLBOverlay() {
+  ctx.fillStyle = 'rgba(4,8,20,0.97)'; ctx.fillRect(0, 0, CW, CH);
+  ctx.fillStyle = '#f59e0b'; ctx.font = 'bold 19px monospace'; ctx.textAlign = 'center'; ctx.fillText('LEADERBOARD', CW / 2, 36);
+  ctx.fillStyle = '#22c55e'; ctx.font = 'bold 14px monospace'; ctx.fillText(`${lb.wins}W`, CW / 2 - 55, 62);
+  ctx.fillStyle = 'rgba(255,255,255,0.2)'; ctx.font = '13px monospace'; ctx.fillText('/', CW / 2, 62);
+  ctx.fillStyle = '#ef4444'; ctx.font = 'bold 14px monospace'; ctx.fillText(`${lb.losses}L`, CW / 2 + 42, 62);
+  ct(`${lb.total} games played`, '#374151', 80, 10);
+  ctx.fillStyle = 'rgba(255,255,255,0.05)'; ctx.fillRect(28, 92, CW - 56, 22);
+  ctx.fillStyle = 'rgba(255,255,255,0.3)'; ctx.font = '8px monospace'; ctx.textAlign = 'left'; ctx.fillText('DATE', 48, 107); ctx.textAlign = 'center'; ctx.fillText('RESULT', CW / 2, 107); ctx.textAlign = 'right'; ctx.fillText('SCORE', CW - 50, 107);
+  if (!lb.history.length) { ct('No games yet — play to add entries!', '#374151', 170, 12); }
+  else lb.history.slice(0, 10).forEach((e, i) => {
+    const y = 128 + i * 27; if (i % 2 === 0) { ctx.fillStyle = 'rgba(255,255,255,0.02)'; ctx.fillRect(28, y - 12, CW - 56, 26); }
+    ctx.fillStyle = '#374151'; ctx.font = '9px monospace'; ctx.textAlign = 'left'; ctx.fillText(e.d, 48, y + 2);
+    ctx.fillStyle = e.r === 'W' ? '#22c55e' : '#ef4444'; ctx.font = 'bold 10px monospace'; ctx.textAlign = 'center'; ctx.fillText(e.r === 'W' ? 'WIN' : 'LOSS', CW / 2 - 18, y + 2);
+    if (e.sd) { ctx.fillStyle = '#f59e0b'; ctx.font = '7px monospace'; ctx.fillText('SD', CW / 2 + 40, y + 2); }
+    ctx.fillStyle = '#94a3b8'; ctx.font = '10px monospace'; ctx.textAlign = 'right'; ctx.fillText(e.s, CW - 50, y + 2);
+  });
+  if (blink()) ct('CLICK TO CLOSE', 'rgba(255,255,255,0.28)', CH - 12, 10);
+}
+
+function draw() {
+  ctx.clearRect(0, 0, CW, CH); drawStadium(); drawGoalNet();
+  const cpuT = ['CPU_GK', 'CPU_SHOOT', 'CPU_RESULT'].includes(phase);
+  const pSh = ['P_AIM', 'P_SHOOT', 'P_RESULT'].includes(phase);
+  const cDT = phase === 'P_SHOOT' ? animT : phase === 'P_RESULT' ? 1 : 0;
+  const pDT = phase === 'CPU_SHOOT' ? animT : phase === 'CPU_RESULT' ? 1 : 0;
+  const kT = phase === 'P_SHOOT' ? animT : phase === 'P_RESULT' ? 1 : 0;
+  const ckT = phase === 'CPU_SHOOT' ? animT : phase === 'CPU_RESULT' ? 1 : 0;
+  if (cpuT) { drawHumanGK(pGKX, pGKY, pGKCommitX, pGKCommitY, '#1d4ed8', '#e8e8e8', true, pDT); drawKicker(ckT, '#6366f1', '#2d1b00'); }
+  else { drawHumanGK(cpuGKX, cpuGKY, cpuGKTX, cpuGKTY, '#eab308', '#e8e8e8', false, cDT); if (pSh) drawKicker(kT, '#16a34a', '#1a1a1a'); }
+  if (phase === 'P_SHOOT') drawBall(CW / 2 + (shotX - CW / 2) * animT, 396 + (shotY - 396) * animT, 1 - animT * 0.52);
+  else if (phase === 'P_RESULT') drawBall(shotX, shotY, 0.45);
+  else if (phase === 'CPU_SHOOT') drawBall(CW / 2 + (cpuSX - CW / 2) * animT, 396 + (cpuSY - 396) * animT, 1 - animT * 0.52);
+  else if (phase === 'CPU_RESULT') drawBall(cpuSX, cpuSY, 0.45);
+  else drawBall(CW / 2, 396, 1);
+  if (phase === 'P_AIM') { drawAimCursor(); drawPowerBar(); drawBanner('YOUR SHOT — Aim in the goal and click to shoot!', '#22c55e'); if (blink()) ct('MOVE MOUSE TO AIM  •  CLICK TO SHOOT', 'rgba(255,255,255,0.22)', 413); }
+  if (phase === 'CPU_GK') { drawDiveCursor(); drawBanner('DEFEND — Move mouse in goal, click to dive!', '#60a5fa'); if (blink()) ct('MOVE MOUSE  •  CLICK TO DIVE', 'rgba(255,255,255,0.22)', 413); }
+  if (phase === 'P_RESULT' || phase === 'CPU_RESULT') { const g = msg === 'GOAL!'; ov(0.2, g ? '34,197,94' : '239,68,68'); ctx.fillStyle = g ? '#22c55e' : '#ef4444'; ctx.font = 'bold 44px monospace'; ctx.textAlign = 'center'; ctx.fillText(msg, CW / 2, 190); ct(sub, '#94a3b8', 220, 12); if (blink()) ct(phase === 'P_RESULT' ? 'CLICK TO DEFEND' : 'CLICK TO CONTINUE', 'rgba(255,255,255,0.28)', 256, 10); }
+  if (phase === 'SD_INTRO') { ov(0.82); ctx.fillStyle = '#f59e0b'; ctx.font = 'bold 30px monospace'; ctx.textAlign = 'center'; ctx.fillText('SUDDEN DEATH!', CW / 2, 175); ct('Score to win  •  Miss and you lose', '#94a3b8', 208, 12); ct(`Tied ${pScore} — ${cScore} after ${TOTAL} rounds`, '#4b5563', 230, 10); if (blink()) ct('CLICK TO START', 'rgba(255,255,255,0.28)', 262, 10); }
+  if (phase === 'GAME_OVER') { ov(0.9); const won = pScore > cScore; ctx.fillStyle = won ? '#22c55e' : '#ef4444'; ctx.font = 'bold 36px monospace'; ctx.textAlign = 'center'; ctx.fillText(won ? 'YOU WIN!' : 'CPU WINS!', CW / 2, 128); ctx.fillStyle = '#fff'; ctx.font = 'bold 22px monospace'; ctx.fillText(`${pScore}  —  ${cScore}`, CW / 2, 172); if (isSudden) ct('Decided in sudden death', '#f59e0b', 198, 11); ct(`Career: ${lb.wins}W — ${lb.losses}L  (${lb.total} games)`, '#374151', 222, 10); lbBtn(255, 186, 'VIEW LEADERBOARD  ↗'); ctx.fillStyle = '#22c55e'; ctx.font = 'bold 12px monospace'; if (blink()) ctx.fillText('CLICK ANYWHERE TO PLAY AGAIN', CW / 2, 320); }
+  if (phase === 'INTRO') { ov(0.88); ctx.fillStyle = '#22c55e'; ctx.font = 'bold 30px monospace'; ctx.textAlign = 'center'; ctx.fillText('PENALTY SHOOTOUT', CW / 2, 120); ct('MULTIPLAYER vs CPU', '#f59e0b', 150, 14); ct('Wide stance keeper  •  Smart arms  •  Sudden death', '#4b5563', 174, 10); if (lb.total > 0) ct(`Career: ${lb.wins}W — ${lb.losses}L  (${lb.total} games)`, '#374151', 198, 10); lbBtn(255, 170, 'LEADERBOARD  ↗'); ctx.fillStyle = '#f59e0b'; ctx.font = 'bold 13px monospace'; if (blink()) ctx.fillText('[ CLICK TO KICK OFF ]', CW / 2, 328); }
+  drawBottomBar(); if (showLB) drawLBOverlay();
+}
+
+resetShot();
+function loop() { update(); draw(); requestAnimationFrame(loop); }
+loop();
+</script>
+</body>
+</html>
